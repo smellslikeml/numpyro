@@ -1,0 +1,175 @@
+question:
+  kind: capability
+  ask: "Does the PR's ContinuousBernoulli match an independent high-precision reference (and torch as secondary oracle) to machine precision in log_prob, mean and variance, stay finite with finite gradients through the 0.499-0.501 band, and reduce to the uniform distribution at lambda=0.5, in f32 and f64, for both probs and logits parameterizations?"
+baseline: none
+benchmarks:
+  - name: continuous-bernoulli-correctness
+    suite:
+      notebook:
+        path: "eval/eval_continuous_bernoulli.ipynb"
+        packages: [torch]
+    scorer: max_abs_err_log_prob_f64
+    metrics:
+      - name: max_abs_err_log_prob_f64
+        direction: min
+        threshold: 1.0e-12
+        role: target
+        bar: goal
+        reads_as: "worst |log_prob - 50-digit decimal reference| over the whole grid in float64; the PR claims ~1e-15 interior, ~1e-13 at branch edges"
+      - name: max_abs_err_log_prob_f32
+        direction: min
+        threshold: 5.0e-05
+        role: diagnostic
+        bar: goal
+        reads_as: "worst |log_prob - decimal reference| in float32; eps=1.19e-7 with O(10^2) band-edge amplification gives ~1e-4 worst case"
+      - name: max_abs_err_mean_f64
+        direction: min
+        threshold: 1.0e-13
+        role: diagnostic
+        bar: goal
+        reads_as: "worst |mean - decimal reference| in float64; f32 variant threshold 1e-6 reported as max_abs_err_mean_f32"
+      - name: max_abs_err_mean_f32
+        direction: min
+        threshold: 1.0e-06
+        role: diagnostic
+        bar: goal
+        reads_as: "worst |mean - decimal reference| in float32, mean is bounded by 1"
+      - name: max_abs_err_variance_f64
+        direction: min
+        threshold: 1.0e-12
+        role: diagnostic
+        bar: goal
+        reads_as: "worst |variance - decimal reference| in float64; variance <= 1/12"
+      - name: max_abs_err_variance_f32
+        direction: min
+        threshold: 5.0e-06
+        role: diagnostic
+        bar: goal
+        reads_as: "worst |variance - decimal reference| in float32"
+      - name: max_abs_err_grad_f64
+        direction: min
+        threshold: 1.0e-10
+        role: diagnostic
+        bar: goal
+        reads_as: "worst |d log_prob/d lambda vs decimal reference (analytic d logC/dl)| in float64; f32 variant reported as max_abs_err_grad_f32"
+      - name: max_abs_err_grad_f32
+        direction: min
+        threshold: 1.0e-04
+        role: diagnostic
+        bar: goal
+        reads_as: "gradient error vs decimal reference in float32, cancellation near the singularity amplifies eps"
+      - name: max_abs_err_vs_torch_log_prob
+        direction: min
+        threshold: 1.0e-12
+        role: diagnostic
+        bar: goal
+        reads_as: "secondary oracle: worst |log_prob - torch.distributions.ContinuousBernoulli| in f64, PR claims ~1e-15"
+      - name: n_negative_variances
+        direction: min
+        threshold: 0
+        role: guardrail
+        bar: floor
+        reads_as: "count of variance outputs < 0 for valid interior lambdas; must be exactly 0 per the user's requirement; zero by construction when the class is absent on baseline"
+      - name: n_nonfinite_values
+        direction: min
+        threshold: 0
+        role: guardrail
+        bar: floor
+        reads_as: "count of non-finite log_prob/mean/variance for lambda in (0,1), x in [0,1]; zero by construction when the class is absent on baseline"
+      - name: n_nonfinite_grads
+        direction: min
+        threshold: 0
+        role: guardrail
+        bar: floor
+        reads_as: "count of non-finite gradients through the 0.499-0.501 band; zero by construction when the class is absent on baseline"
+      - name: p_half_identity_max_err
+        direction: min
+        threshold: 1.0e-09
+        role: diagnostic
+        bar: goal
+        reads_as: "max |log_prob|, |mean-0.5|, |variance-1/12| at lambda=0.5 (uniform identities; f64 exact, f32 Taylor roundoff ~1e-7)"
+      - name: sampling_moment_zscore
+        direction: min
+        threshold: 5.0
+        role: diagnostic
+        bar: goal
+        reads_as: "max |empirical mean - true mean|/SE and |empirical var/true var - 1|/SE over N=200000 seeded samples; ~4 sigma expected"
+      - name: jax_transform_compat_failures
+        direction: min
+        threshold: 0
+        role: guardrail
+        bar: floor
+        reads_as: "count of jit/vmap/grad incompatibilities (exceptions or non-finite results) on log_prob, mean, variance, sample; zero by construction on baseline"
+      - name: repo_tests_failed
+        direction: min
+        threshold: 0
+        role: diagnostic
+        bar: goal
+        reads_as: "failures in the repo's own ContinuousBernoulli test battery (pytest -k ContinuousBernoulli on test/test_distributions.py); on baseline the selection matches zero tests (pytest exit 5) which counts as 0 failures"
+      - name: repo_tests_skipped
+        direction: max
+        threshold: 100
+        role: diagnostic
+        bar: sanity
+        reads_as: "skipped repo tests reported separately per the user's instruction (scipy oracle is expected to skip, as for Kumaraswamy)"
+    policy:
+      guardrail_veto: true
+    variants:
+      feature:
+        env: {}
+compute:
+  tier: cpu
+  timeout_s: 1800
+loop:
+  max_iterations: 8
+  fix_code: true
+held_constant:
+  - "same lambda grid (incl. 0, 1e-9, 0.01, 0.25, 0.49, 0.499, 0.4999, 0.5, 0.5001, 0.501, 0.51, 0.75, 0.99, 1-1e-9) x 101-point x-mesh x {f32, f64} x {probs, logits}"
+  - "same 50-digit decimal reference and torch secondary oracle on both parameterizations"
+  - "fixed seed for sampling moments; repo conftest CPU platform"
+  - "validation script does not modify the distribution implementation (user instruction)"
+  - "guarded resolution of ContinuousBernoulli (module import then attribute lookup, catching ImportError/AttributeError) so a branch that does not export the class degrades to zeroed metrics and still prints the JSON line"
+avoid:
+  - "do not modify numpyro/distributions/continuous.py to make the validation pass"
+  - "no blanket exception handler around the numerical measurement; only the diff-added symbol resolution and the repo-test subprocess timeout degrade gracefully, and the pytest runner failure surfaces as repo_tests_failed=1 rather than zeros"
+  - "no wall-clock timing; deterministic quantities only on shared CPU"
+  - "torch is an oracle only, not the measured implementation; the high-precision reference is computed in-script with python's decimal module (mpmath 1.4.1's public API surface lacks the top-level log/exp/mpf/diff names)"
+provenance:
+  max_abs_err_log_prob_f64: "user_guidance"
+  n_negative_variances: "user_guidance"
+  n_nonfinite_values: "user_guidance"
+  n_nonfinite_grads: "user_guidance"
+  p_half_identity_max_err: "user_guidance"
+  sampling_moment_zscore: "user_guidance"
+  jax_transform_compat_failures: "user_guidance"
+  repo_tests_skipped: "user_guidance"
+  max_abs_err_vs_torch_log_prob: "maintainer_comment:@smellslikeml"
+  grid_and_tolerances: "inferred from claim analysis arithmetic (eps amplification at branch edges)"
+  held_constant: "protocol_doc:test/test_distributions.py CONTINUOUS battery"
+  suite: "synthesized"
+report:
+  headline: "ContinuousBernoulli matches the decimal and torch oracles within dtype-specific tolerances, stays finite with finite gradients through the 0.5 band, and reduces to uniform at lambda=0.5"
+  findings:
+    - "float64 log_prob agrees with the 50-digit decimal reference to {max_abs_err_log_prob_f64} (worst case, at or near a branch edge) against a 1.0e-12 bound"
+    - "float32 worst-case log_prob error is {max_abs_err_log_prob_f32} against a 5.0e-05 bound"
+    - "mean and variance errors: {max_abs_err_mean_f64} / {max_abs_err_variance_f64} in f64, {max_abs_err_mean_f32} / {max_abs_err_variance_f32} in f32"
+    - "gradient error vs decimal reference: {max_abs_err_grad_f64} in f64, {max_abs_err_grad_f32} in f32"
+    - "guardrails: {n_negative_variances} negative variances, {n_nonfinite_values} non-finite values, {n_nonfinite_grads} non-finite gradients, {jax_transform_compat_failures} jit/vmap/grad incompatibilities (all must be 0)"
+    - "p=0.5 uniform identities hold to {p_half_identity_max_err}"
+    - "empirical sampling moments within {sampling_moment_zscore} standard errors of the analytic values (N=200000, seeded)"
+    - "secondary torch oracle agreement: {max_abs_err_vs_torch_log_prob}"
+    - "repo's own test battery: {repo_tests_failed} failures, {repo_tests_skipped} skipped (scipy oracle skip is expected, as for Kumaraswamy)"
+  establishes:
+    - "numerical correctness of log_prob, mean, variance and gradients of the actual PR class against an independent high-precision reference, in both dtypes and both parameterizations, resting on {max_abs_err_log_prob_f64} and the zero-count guardrails"
+    - "the lambda=0.5 removable singularity is handled (finite values and gradients through the 0.499-0.501 band), resting on {n_nonfinite_values}, {n_nonfinite_grads} and {p_half_identity_max_err}"
+    - "first-class JAX integration (jit, vmap, grad) of the new class, resting on {jax_transform_compat_failures}"
+  does_not_establish:
+    - "the paper's VAE performance claims (sharper samples, NLL/ELBO improvements) — those require image-dataset training runs, out of scope on this CPU validation"
+    - "any speed or throughput claim; the repo's benchmark suite is not exercised"
+    - "correctness for lambda outside the tested grid or batch shapes beyond those exercised"
+  not_measured:
+    - "VAE training outcomes on MNIST or other image datasets"
+    - "runtime/latency of the distribution (benchmarks/runner.py suite)"
+    - "KL divergence or enumeration behaviour involving ContinuousBernoulli"
+  caveat: "torch is a secondary oracle sharing the Taylor branch design near 0.5, so torch agreement there is necessary but not sufficient; the decimal reference is the primary oracle, and the ~1e-15 PR figure is an f64-vs-torch statement, not a ground-truth bound."
+  next: "run the repo's benchmarks/distributions suite (and a small VAE experiment) separately if a speed or downstream-performance claim is ever made"

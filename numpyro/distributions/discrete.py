@@ -1175,6 +1175,24 @@ class OrderedLogistic(CategoricalProbs):
 
 
 class MultinomialProbs(Distribution):
+    r"""A Multinomial discrete random vector over :math:`K` mutually exclusive
+    outcomes, parameterized by a probability vector on the simplex and a total
+    count :math:`n` of i.i.d. trials.
+
+    The Probability Mass Function (PMF) of the Multinomial distribution is
+    defined as:
+
+    .. math::
+        P(X = \mathbf{x} \mid \mathbf{p}, n) =
+        \frac{n!}{\prod_{k=0}^{K-1} x_k!} \prod_{k=0}^{K-1} p_k^{x_k}
+
+    where the probability vector :math:`\mathbf{p} = (p_0, p_1, \dots, p_{K-1})`
+    (:attr:`probs`) satisfies :math:`p_k \ge 0` and :math:`\sum_{k=0}^{K-1} p_k = 1`,
+    :math:`n` is the number of trials (:attr:`total_count`), and the count vector
+    :math:`\mathbf{x} = (x_0, x_1, \dots, x_{K-1})` lies on the support
+    :math:`x_k \in \{0, 1, \dots, n\}` with :math:`\sum_{k=0}^{K-1} x_k = n`.
+    """
+
     arg_constraints = {
         "probs": constraints.simplex,
         "total_count": constraints.nonnegative_integer,
@@ -1190,6 +1208,15 @@ class MultinomialProbs(Distribution):
         total_count_max: Optional[int] = None,
         validate_args: Optional[bool] = None,
     ):
+        r"""
+        :param probs: Category probability vector on the simplex; the trailing
+            dimension indexes the :math:`K` categories and must sum to one.
+        :param total_count: Number of trials :math:`n`. If this is a JAX array,
+            it is required to specify `total_count_max`.
+        :param total_count_max: The maximum number of trials,
+            i.e. `max(total_count)`, used to size the sampler's internal arrays.
+        :param validate_args: If True, enforce domain constraints during initialization.
+        """
         if jnp.ndim(probs) < 1:
             raise ValueError("`probs` parameter must be at least one-dimensional.")
         batch_shape, event_shape = self.infer_shapes(
@@ -1207,6 +1234,19 @@ class MultinomialProbs(Distribution):
     def sample(
         self, key: Optional[jax.Array], sample_shape: tuple[int, ...] = ()
     ) -> Array:
+        r"""Draw count-vector samples from the Multinomial distribution.
+
+        This method delegates to :func:`~numpyro.distributions.util.multinomial`,
+        which draws :attr:`total_count` category indices with
+        :func:`~numpyro.distributions.util.categorical` (an inverse-CDF sampler
+        over :attr:`probs`) and accumulates them into counts.
+
+        :param key: A JAX random number generator key (PRNG state).
+        :param sample_shape: Desired sample dimensions to prepend to the batch shape.
+        :return: Integer count vectors :math:`\mathbf{x}` with
+            :math:`\sum_{k=0}^{K-1} x_k =` :attr:`total_count`, drawn from the
+            Multinomial distribution.
+        """
         assert is_prng_key(key)
         assert key is not None
         return multinomial(
@@ -1219,6 +1259,22 @@ class MultinomialProbs(Distribution):
 
     @validate_sample
     def log_prob(self, value: ArrayLike) -> Array:
+        r"""Evaluate the log probability mass function at ``value``.
+
+        .. math::
+            \ln P(X = \mathbf{x} \mid \mathbf{p}, n) =
+            \ln\Gamma(n + 1)
+            + \sum_{k=0}^{K-1} \left[ x_k \ln p_k - \ln\Gamma(x_k + 1) \right]
+
+        where :math:`n` is :attr:`total_count`. The implementation uses
+        :func:`~jax.scipy.special.gammaln` for the factorial terms and
+        :func:`~jax.scipy.special.xlogy` so that zero counts contribute
+        correctly even when some :math:`p_k = 0`.
+
+        :param value: Count vector :math:`\mathbf{x}` whose last dimension has
+            size :math:`K` and sums to :attr:`total_count`.
+        :return: Log probability scores evaluated under the Multinomial PMF.
+        """
         value = jnp.array(value, jnp.result_type(float))
         return gammaln(self.total_count + 1) + jnp.sum(
             xlogy(value, self.probs) - gammaln(value + 1), axis=-1
@@ -1226,18 +1282,40 @@ class MultinomialProbs(Distribution):
 
     @lazy_property
     def logits(self) -> Array:
+        r"""The log-probability (logits) parameter of the Multinomial
+        distribution is the (already-normalized) log of the category
+        probabilities:
+
+        .. math::
+            \alpha_k = \ln p_k, \quad k \in \{0, 1, \dots, K-1\}
+        """
         return _to_logits_multinom(self.probs)
 
     @property
     def mean(self) -> Array:
+        r"""Mean of the Multinomial distribution.
+
+        .. math::
+            \mathbb{E}[X_k] = n\, p_k, \quad k \in \{0, 1, \dots, K-1\}
+        """
         return self.probs * jnp.expand_dims(self.total_count, -1)
 
     @property
     def variance(self) -> Array:
+        r"""Variance of the Multinomial distribution.
+
+        .. math::
+            \mathrm{Var}(X_k) = n\, p_k (1 - p_k),
+            \quad k \in \{0, 1, \dots, K-1\}
+        """
         return jnp.expand_dims(self.total_count, -1) * self.probs * (1 - self.probs)
 
     @constraints.dependent_property(is_discrete=True, event_dim=1)
     def support(self) -> constraints.Constraint:
+        r"""The support of the Multinomial distribution is the set of count
+        vectors :math:`\mathbf{x} \in \{0, 1, \dots, n\}^K` whose entries sum to
+        :attr:`total_count` :math:`n`.
+        """
         return constraints.multinomial(self.total_count)
 
     @classmethod
@@ -1250,6 +1328,27 @@ class MultinomialProbs(Distribution):
 
 
 class MultinomialLogits(Distribution):
+    r"""A Multinomial discrete random vector over :math:`K` mutually exclusive
+    outcomes, parameterized by unnormalized log-probabilities (logits) and a
+    total count :math:`n` of i.i.d. trials.
+
+    The Probability Mass Function (PMF) of the Multinomial distribution is
+    defined, via the softmax transformation of the logits, as:
+
+    .. math::
+        P(X = \mathbf{x} \mid \boldsymbol{\alpha}, n) =
+        \frac{n!}{\prod_{k=0}^{K-1} x_k!}
+        \prod_{k=0}^{K-1} \left(
+            \frac{\exp(\alpha_k)}{\sum_{j=0}^{K-1} \exp(\alpha_j)}
+        \right)^{x_k}
+
+    where :math:`\boldsymbol{\alpha} = (\alpha_0, \alpha_1, \dots, \alpha_{K-1})`
+    is the real-valued logits vector (:attr:`logits`), :math:`n` is the number
+    of trials (:attr:`total_count`), and the count vector
+    :math:`\mathbf{x} = (x_0, x_1, \dots, x_{K-1})` lies on the support
+    :math:`x_k \in \{0, 1, \dots, n\}` with :math:`\sum_{k=0}^{K-1} x_k = n`.
+    """
+
     arg_constraints = {
         "logits": constraints.real_vector,
         "total_count": constraints.nonnegative_integer,
@@ -1265,6 +1364,16 @@ class MultinomialLogits(Distribution):
         total_count_max: Optional[int] = None,
         validate_args: Optional[bool] = None,
     ):
+        r"""
+        :param logits: Real-valued logits vector; the trailing dimension indexes
+            the :math:`K` categories. Logits are unnormalized and converted to
+            probabilities via the softmax function.
+        :param total_count: Number of trials :math:`n`. If this is a JAX array,
+            it is required to specify `total_count_max`.
+        :param total_count_max: The maximum number of trials,
+            i.e. `max(total_count)`, used to size the sampler's internal arrays.
+        :param validate_args: If True, enforce domain constraints during initialization.
+        """
         if jnp.ndim(logits) < 1:
             raise ValueError("`logits` parameter must be at least one-dimensional.")
         batch_shape, event_shape = self.infer_shapes(
@@ -1284,6 +1393,20 @@ class MultinomialLogits(Distribution):
     def sample(
         self, key: Optional[jax.Array], sample_shape: tuple[int, ...] = ()
     ) -> Array:
+        r"""Draw count-vector samples from the Multinomial distribution.
+
+        This method delegates to :func:`~numpyro.distributions.util.multinomial`,
+        which draws :attr:`total_count` category indices with
+        :func:`~numpyro.distributions.util.categorical` (an inverse-CDF sampler
+        over :attr:`probs`, the softmax of :attr:`logits`) and accumulates them
+        into counts.
+
+        :param key: A JAX random number generator key (PRNG state).
+        :param sample_shape: Desired sample dimensions to prepend to the batch shape.
+        :return: Integer count vectors :math:`\mathbf{x}` with
+            :math:`\sum_{k=0}^{K-1} x_k =` :attr:`total_count`, drawn from the
+            Multinomial distribution.
+        """
         assert is_prng_key(key)
         assert key is not None
         return multinomial(
@@ -1296,6 +1419,23 @@ class MultinomialLogits(Distribution):
 
     @validate_sample
     def log_prob(self, value: ArrayLike) -> Array:
+        r"""Evaluate the log probability mass function at ``value``.
+
+        .. math::
+            \ln P(X = \mathbf{x} \mid \boldsymbol{\alpha}, n) =
+            \ln\Gamma(n + 1)
+            + \sum_{k=0}^{K-1} \left[ x_k \alpha_k - \ln\Gamma(x_k + 1) \right]
+            - n\,\ln\!\sum_{j=0}^{K-1} \exp(\alpha_j)
+
+        where :math:`n` is :attr:`total_count`. The normalizing log-partition is
+        computed via :func:`~jax.scipy.special.logsumexp`, which uses the
+        standard max-subtraction trick to guarantee numerical stability in the
+        presence of large or widely-spread logit magnitudes.
+
+        :param value: Count vector :math:`\mathbf{x}` whose last dimension has
+            size :math:`K` and sums to :attr:`total_count`.
+        :return: Log probability scores evaluated under the Multinomial PMF.
+        """
         if self._validate_args:
             self._validate_sample(value)
         normalize_term = self.total_count * logsumexp(self.logits, axis=-1) - gammaln(
@@ -1307,18 +1447,44 @@ class MultinomialLogits(Distribution):
 
     @lazy_property
     def probs(self) -> Array:
+        r"""The probability vector of the Multinomial distribution is given by
+        the softmax of the logits:
+
+        .. math::
+            p_k = \frac{\exp(\alpha_k)}{\sum_{j=0}^{K-1} \exp(\alpha_j)},
+            \quad k \in \{0, 1, \dots, K-1\}
+        """
         return _to_probs_multinom(self.logits)
 
     @property
     def mean(self) -> Array:
+        r"""Mean of the Multinomial distribution.
+
+        .. math::
+            \mathbb{E}[X_k] = n\, p_k, \quad k \in \{0, 1, \dots, K-1\}
+
+        where :math:`p_k = \mathrm{softmax}(\boldsymbol{\alpha})_k`.
+        """
         return jnp.expand_dims(self.total_count, -1) * self.probs
 
     @property
     def variance(self) -> Array:
+        r"""Variance of the Multinomial distribution.
+
+        .. math::
+            \mathrm{Var}(X_k) = n\, p_k (1 - p_k),
+            \quad k \in \{0, 1, \dots, K-1\}
+
+        where :math:`p_k = \mathrm{softmax}(\boldsymbol{\alpha})_k`.
+        """
         return jnp.expand_dims(self.total_count, -1) * self.probs * (1 - self.probs)
 
     @constraints.dependent_property(is_discrete=True, event_dim=1)
     def support(self) -> constraints.Constraint:
+        r"""The support of the Multinomial distribution is the set of count
+        vectors :math:`\mathbf{x} \in \{0, 1, \dots, n\}^K` whose entries sum to
+        :attr:`total_count` :math:`n`.
+        """
         return constraints.multinomial(self.total_count)
 
     @classmethod
@@ -1368,14 +1534,20 @@ def Multinomial(
 
 class Poisson(Distribution):
     r"""
-    Creates a Poisson distribution parameterized by rate, the rate parameter.
+    Creates a Poisson distribution parameterized by ``rate``, the rate parameter.
 
-    Samples are nonnegative integers, with a pmf given by
+    The Poisson distribution models the number of events occurring in a fixed
+    interval given a constant average rate :math:`\lambda > 0`. Samples are
+    nonnegative integers :math:`k \in \{0, 1, 2, \dots\}`, with a probability
+    mass function (PMF) given by
 
     .. math::
-      \mathrm{rate}^k \frac{e^{-\mathrm{rate}}}{k!}
+      P(X = k \mid \lambda) = \frac{\lambda^k e^{-\lambda}}{k!}
 
-    :param numpy.ndarray rate: The rate parameter
+    where :math:`\lambda` is the ``rate`` parameter. A defining property of the
+    distribution is that its mean and variance are both equal to :math:`\lambda`.
+
+    :param numpy.ndarray rate: The rate parameter :math:`\lambda \ge 0`.
     :param bool is_sparse: Whether to assume value is mostly zero when computing
         :meth:`log_prob`, which can speed up computation when data is sparse.
     """
@@ -1398,12 +1570,34 @@ class Poisson(Distribution):
     def sample(
         self, key: Optional[jax.Array], sample_shape: tuple[int, ...] = ()
     ) -> Array:
+        r"""Draw samples from the Poisson distribution using
+        :func:`~jax.random.poisson`.
+
+        :param key: A JAX PRNG key.
+        :param sample_shape: Sample dimensions to prepend to the batch shape.
+        :return: Nonnegative integer samples of shape ``sample_shape + batch_shape``.
+        :rtype: Array
+        """
         assert is_prng_key(key)
         assert key is not None
         return random.poisson(key, self.rate, shape=sample_shape + self.batch_shape)
 
     @validate_sample
     def log_prob(self, value: ArrayLike) -> Array:
+        r"""Calculate the log of the probability mass function.
+
+        .. math::
+            \log P(X = k \mid \lambda) = k \log \lambda - \log(k!) - \lambda
+
+        where :math:`\log(k!)` is evaluated as :math:`\log \Gamma(k + 1)` for
+        numerical stability. When ``is_sparse`` is set, entries with
+        :math:`k = 0` reduce to :math:`-\lambda` and only the nonzero entries
+        incur the full computation.
+
+        :param value: Values at which to evaluate the log PMF.
+        :return: Log probability mass.
+        :rtype: Array
+        """
         # Using an integer vs. floating-point `rate` leads to differing results.
         # To ensure consistent behavior, `rate` is explicitly cast to a floating-point type.
         # See: https://github.com/pyro-ppl/numpyro/issues/2181
@@ -1430,13 +1624,34 @@ class Poisson(Distribution):
 
     @property
     def mean(self) -> Array:
+        r"""Analytical mean of the Poisson distribution.
+
+        .. math:: E[X] = \lambda
+        """
         return jnp.asarray(self.rate)
 
     @property
     def variance(self) -> Array:
+        r"""Analytical variance of the Poisson distribution.
+
+        .. math:: \operatorname{Var}(X) = \lambda
+        """
         return jnp.asarray(self.rate)
 
     def cdf(self, value: ArrayLike) -> Array:
+        r"""Cumulative distribution function evaluated at ``value``.
+
+        For a nonnegative integer :math:`k = \lfloor x \rfloor`, the CDF equals
+        the regularized upper incomplete gamma function
+
+        .. math::
+            P(X \le x) = Q(\lfloor x \rfloor + 1, \lambda)
+            = \frac{\Gamma(\lfloor x \rfloor + 1, \lambda)}{\lfloor x \rfloor !}
+
+        :param value: Value to evaluate.
+        :return: Cumulative probability.
+        :rtype: Array
+        """
         k = jnp.floor(value) + 1
         return gammaincc(k, self.rate)
 
